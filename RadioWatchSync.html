@@ -73,7 +73,7 @@ function encodeBpc(ms) {
   return [0, 1, 2].flatMap(frame => {
     const time = [frame, 0, ...pairs(hour % 12, 2), ...pairs(t.getUTCMinutes(), 3), ...pairs(t.getUTCDay() || 7, 2)];
     const symbols = [...time, (hour >= 12 ? 2 : 0) + parity(time), ...day, (year & 64 ? 2 : 0) + parity(day)];
-    return [0, ...symbols.map(x => x + 1)];
+    return [0.01, ...symbols.map(x => x + 1)]; // 起始標記只靜音 1 毫秒
   });
 }
 
@@ -148,10 +148,10 @@ function encodeDcf77(ms) {
 }
 
 // 喇叭播電台頻率的 1/divisor，靠諧波得到電台頻率。
-// 3 倍諧波較強，但 77.5 kHz 的 1/3 超過音訊上限 24 kHz，只能用 1/5。
-// low 是弱訊號的音量，與真實電台相同；BPC 改成 0（完全靜音）時實測收不到
+// 77.5 kHz 的 1/3 超過音訊上限 24 kHz，只能用 1/5。low 是弱訊號的音量，與真實電台相同。
+// BPC 的 divisor、low 與標記處的短暫靜音，比照實測可對時的 app 錄音
 const STATIONS = {
-  bpc: { hz: 68500, divisor: 3, low: 0.316, encode: encodeBpc },
+  bpc: { hz: 68500, divisor: 5, low: 0, encode: encodeBpc },
   jjy40: { hz: 40000, divisor: 3, low: 0.316, encode: encodeJjy, startsHigh: true },
   jjy60: { hz: 60000, divisor: 3, low: 0.316, encode: encodeJjy, startsHigh: true },
   wwvb: { hz: 60000, divisor: 3, low: 0.141, encode: encodeWwvb },
