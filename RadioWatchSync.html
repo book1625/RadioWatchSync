@@ -159,13 +159,14 @@ const STATIONS = {
   dcf77: { hz: 77500, divisor: 5, low: 0.15, encode: encodeDcf77 },
 };
 
-// 取樣值截成整數階，有些裝置這樣才會漏出諧波（做法同 timestation）。長度取 3 秒，各電台都剛好是整數個週期，循環時不會中斷
+// 取樣值截成整數階，有些裝置這樣才會漏出諧波（做法同 timestation）。長度取 3 秒，各電台都剛好是整數個週期，循環時不會中斷。
+// 偏移半個取樣，讓切換點落在波形的零點，跳動聲最大
 function createTone({ hz, divisor }) {
   const buffer = ctx.createBuffer(1, ctx.sampleRate * 3, ctx.sampleRate);
   const period = ctx.sampleRate * divisor;
   const steps = ctx.sampleRate / divisor;
   buffer.getChannelData(0).forEach((_, n, data) => {
-    data[n] = Math.trunc(Math.sin(2 * Math.PI * (n * hz % period) / period) * steps) / steps;
+    data[n] = Math.trunc(Math.sin(2 * Math.PI * ((n + 0.5) * hz % period) / period) * steps) / steps;
   });
   const source = ctx.createBufferSource();
   source.buffer = buffer;
@@ -173,14 +174,17 @@ function createTone({ hz, divisor }) {
   return source;
 }
 
-let ctx = null, station, gain, nextMinute, timer, startedAt, wakeLock;
+let ctx = null, station, gain, toneStart, nextMinute, timer, startedAt, wakeLock;
 
 function scheduleMinute(minuteMs) {
   // 系統時間對應到音訊時間，扣掉輸出延遲
   const offset = ctx.currentTime - (ctx.outputLatency || 0) - Date.now() / 1000;
+  // 對齊到主音的固定相位（每 10 毫秒重複一次），否則每分鐘切斷的位置不同，跳動聲會忽大忽小。
+  // 提前半個取樣，避免捨入誤差讓切換點差一個取樣
+  const start = toneStart + Math.round((minuteMs / 1000 + offset - toneStart) * 100) / 100 - 0.5 / ctx.sampleRate;
   const [first, rest] = station.startsHigh ? [1, station.low] : [station.low, 1];
   station.encode(minuteMs).forEach((length, i) => {
-    const at = minuteMs / 1000 + i + offset;
+    const at = start + i;
     if (at < ctx.currentTime) return;
     if (length) gain.gain.setValueAtTime(first, at);
     gain.gain.setValueAtTime(rest, at + length / 10);
@@ -212,10 +216,11 @@ async function start() {
   stationSelect.disabled = true;
   const tone = createTone(station);
   tone.connect(gain).connect(ctx.destination);
-  tone.start();
   toggle.textContent = '停止';
   toggle.className = 'on';
   await ctx.resume();
+  toneStart = ctx.currentTime + 0.1;
+  tone.start(toneStart);
   startedAt = Date.now();
   nextMinute = Math.floor(startedAt / MINUTE) * MINUTE;
   // 直接開檔案時 wakeLock 可能不可用，另外播放無聲影片防止熄屏
