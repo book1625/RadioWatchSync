@@ -30,7 +30,7 @@
 <button id="toggle">開始</button>
 <div id="status">未發送</div>
 <p>音量開到最大，不要戴著耳機。發送時保持螢幕開啟。</p>
-<p>版本 4</p>
+<p>版本 5</p>
 <video id="awake" muted playsinline></video>
 <script>
 const MINUTE = 60000;
@@ -149,15 +149,15 @@ function encodeDcf77(ms) {
 }
 
 // 喇叭播電台頻率的 1/divisor，靠諧波得到電台頻率。
-// 77.5 kHz 的 1/3 超過音訊上限 24 kHz，只能用 1/5。low 是弱訊號的音量，與真實電台相同。
-// BPC 的 divisor、low 與標記處的短暫靜音，比照實測可對時的 app 錄音
+// 77.5 kHz 的 1/3 超過音訊上限 24 kHz，只能用 1/5。
+// BPC 的 divisor、標記處的短暫靜音與弱訊號完全靜音，比照實測可對時的 app 錄音，其他電台也用完全靜音
 const STATIONS = {
-  bpc: { hz: 68500, divisor: 5, low: 0, encode: encodeBpc },
-  jjy40: { hz: 40000, divisor: 3, low: 0.316, encode: encodeJjy, startsHigh: true },
-  jjy60: { hz: 60000, divisor: 3, low: 0.316, encode: encodeJjy, startsHigh: true },
-  wwvb: { hz: 60000, divisor: 3, low: 0.141, encode: encodeWwvb },
-  msf: { hz: 60000, divisor: 3, low: 0, encode: encodeMsf },
-  dcf77: { hz: 77500, divisor: 5, low: 0.15, encode: encodeDcf77 },
+  bpc: { hz: 68500, divisor: 5, encode: encodeBpc },
+  jjy40: { hz: 40000, divisor: 3, encode: encodeJjy, startsHigh: true },
+  jjy60: { hz: 60000, divisor: 3, encode: encodeJjy, startsHigh: true },
+  wwvb: { hz: 60000, divisor: 3, encode: encodeWwvb },
+  msf: { hz: 60000, divisor: 3, encode: encodeMsf },
+  dcf77: { hz: 77500, divisor: 5, encode: encodeDcf77 },
 };
 
 // 取樣值截成整數階，有些裝置這樣才會漏出諧波（做法同 timestation）。長度取 3 秒，各電台都剛好是整數個週期，循環時不會中斷。
@@ -177,18 +177,24 @@ function createTone({ hz, divisor }) {
 
 let ctx = null, station, gain, toneStart, nextMinute, timer, startedAt, wakeLock;
 
+const gcd = (a, b) => b ? gcd(b, a % b) : a;
+
 function scheduleMinute(minuteMs) {
   // 系統時間對應到音訊時間，扣掉輸出延遲
   const offset = ctx.currentTime - (ctx.outputLatency || 0) - Date.now() / 1000;
-  // 對齊到主音的固定相位（每 10 毫秒重複一次），否則每分鐘切斷的位置不同，跳動聲會忽大忽小。
+  // 切換點對齊到主音的同一相位，否則每次切斷的位置不同，跳動聲會忽大忽小。
   // 提前半個取樣，避免捨入誤差讓切換點差一個取樣
-  const start = toneStart + Math.round((minuteMs / 1000 + offset - toneStart) * 100) / 100 - 0.5 / ctx.sampleRate;
-  const [first, rest] = station.startsHigh ? [1, station.low] : [station.low, 1];
+  const period = ctx.sampleRate * station.divisor;
+  const grid = period / gcd(period, station.hz) / ctx.sampleRate;
+  const align = time => toneStart + Math.round((time - toneStart) / grid) * grid - 0.5 / ctx.sampleRate;
+  const [first, rest] = station.startsHigh ? [1, 0] : [0, 1];
   station.encode(minuteMs).forEach((length, i) => {
-    const at = start + i;
+    const time = minuteMs / 1000 + i + offset;
+    const at = align(time);
     if (at < ctx.currentTime) return;
     if (length) gain.gain.setValueAtTime(first, at);
-    gain.gain.setValueAtTime(rest, at + length / 10);
+    // 比 0.1 秒短的是 BPC 標記，對齊後會消失，直接接在開頭之後
+    gain.gain.setValueAtTime(rest, length < 1 ? at + length / 10 : align(time + length / 10));
   });
 }
 
