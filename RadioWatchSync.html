@@ -1,0 +1,252 @@
+<!DOCTYPE html>
+<html lang="zh-Hant">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>電波錶校時</title>
+<style>
+  body { margin: 0; min-height: 100vh; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 20px; background: #111; color: #eee; font-family: system-ui, sans-serif; text-align: center; }
+  #clock { font-size: 20vmin; line-height: 1; font-variant-numeric: tabular-nums; }
+  #date, #status { color: #aaa; }
+  #awake { position: fixed; width: 1px; height: 1px; opacity: 0; }
+  select { font-size: 18px; padding: 8px; }
+  button { font-size: 24px; padding: 16px 48px; border: 0; border-radius: 8px; background: #2d7dd2; color: #fff; }
+  button.on { background: #b23b3b; }
+  p { margin: 0; padding: 0 16px; }
+</style>
+</head>
+<body>
+<select id="station">
+  <option value="bpc">中國 BPC 68.5 kHz</option>
+  <option value="jjy40">日本 JJY 40 kHz</option>
+  <option value="jjy60">日本 JJY 60 kHz</option>
+  <option value="wwvb">北美 WWVB 60 kHz</option>
+  <option value="msf">英國 MSF 60 kHz</option>
+  <option value="dcf77">德國 DCF77 77.5 kHz</option>
+</select>
+<p>手錶的地區要設在該電台涵蓋的地區</p>
+<div id="clock">--:--:--</div>
+<div id="date"></div>
+<button id="toggle">開始</button>
+<div id="status">未發送</div>
+<p>音量開到最大，不要戴著耳機。發送時保持螢幕開啟。</p>
+<video id="awake" muted playsinline></video>
+<script>
+const MINUTE = 60000;
+const HOUR = 60 * MINUTE;
+
+// 回傳的 Date 要用 getUTC* 讀取，讀到的就是該時區的時間
+const toZone = (ms, timeZone) => new Date(new Date(ms).toLocaleString('sv-SE', { timeZone }).replace(' ', 'T') + 'Z');
+const isDst = (ms, timeZone, standardHours) => (toZone(ms, timeZone) - ms) / HOUR > standardHours;
+
+const count = bits => bits.reduce((sum, bit) => sum + bit, 0);
+
+// 從 start 起依權重填入 BCD，null 表示該位置不使用
+function put(bits, start, value, weights) {
+  weights.map((weight, i) => [weight, start + i]).sort((a, b) => b[0] - a[0]).forEach(([weight, i]) => {
+    if (weight && value >= weight) { value -= weight; bits[i] = 1; }
+  });
+}
+
+// JJY 與 WWVB 共用：分、時、一年中的第幾天
+function putDayTime(bits, t) {
+  const dayOfYear = Math.floor((t - Date.UTC(t.getUTCFullYear(), 0, 1)) / (24 * HOUR)) + 1;
+  put(bits, 1, t.getUTCMinutes(), [40, 20, 10, null, 8, 4, 2, 1]);
+  put(bits, 12, t.getUTCHours(), [20, 10, null, 8, 4, 2, 1]);
+  put(bits, 22, dayOfYear, [200, 100, null, 80, 40, 20, 10, null, 8, 4, 2, 1]);
+}
+const isMarker = i => i === 0 || i % 10 === 9;
+
+// 以下各函式回傳一分鐘內 60 秒的編碼，數字是每秒開頭那一段的長度（0.1 秒）。
+// 開頭是弱訊號，其餘是強訊號；JJY 相反
+
+// 中國，UTC+8，每 20 秒送一組，每秒 2 位元
+function encodeBpc(ms) {
+  const t = toZone(ms, 'Asia/Shanghai');
+  const hour = t.getUTCHours();
+  const year = t.getUTCFullYear() % 100;
+  // 把數值拆成 n 個 2 位元符號，高位在前
+  const pairs = (value, n) => Array.from({ length: n }, (_, i) => (value >> 2 * (n - 1 - i)) & 3);
+  // 偶同位元：符號 1、2 各含一個 1，符號 0、3 含偶數個，不影響結果
+  const parity = symbols => symbols.filter(x => x === 1 || x === 2).length % 2;
+  const day = [...pairs(t.getUTCDate(), 3), ...pairs(t.getUTCMonth() + 1, 2), ...pairs(year & 63, 3)];
+  return [0, 1, 2].flatMap(frame => {
+    const time = [frame, 0, ...pairs(hour % 12, 2), ...pairs(t.getUTCMinutes(), 3), ...pairs(t.getUTCDay() || 7, 2)];
+    const symbols = [...time, (hour >= 12 ? 2 : 0) + parity(time), ...day, (year & 64 ? 2 : 0) + parity(day)];
+    return [0, ...symbols.map(x => x + 1)];
+  });
+}
+
+// 日本，UTC+9
+function encodeJjy(ms) {
+  const t = toZone(ms, 'Asia/Tokyo');
+  const bits = Array(60).fill(0);
+  putDayTime(bits, t);
+  bits[36] = count(bits.slice(12, 19)) % 2;
+  bits[37] = count(bits.slice(1, 9)) % 2;
+  put(bits, 41, t.getUTCFullYear() % 100, [80, 40, 20, 10, 8, 4, 2, 1]);
+  put(bits, 50, t.getUTCDay(), [4, 2, 1]);
+  return bits.map((bit, i) => isMarker(i) ? 2 : bit ? 5 : 8);
+}
+
+// 北美，送 UTC，另附美國夏令時間狀態
+function encodeWwvb(ms) {
+  const t = new Date(ms);
+  const year = t.getUTCFullYear();
+  const today = Date.UTC(year, t.getUTCMonth(), t.getUTCDate());
+  const bits = Array(60).fill(0);
+  putDayTime(bits, t);
+  bits[36] = bits[38] = 1; // UT1 差值為 +0
+  put(bits, 45, year % 100, [80, 40, 20, 10, null, 8, 4, 2, 1]);
+  bits[55] = Number(new Date(Date.UTC(year, 1, 29)).getUTCMonth() === 1); // 閏年
+  bits[57] = Number(isDst(today + 24 * HOUR, 'America/New_York', -5));
+  bits[58] = Number(isDst(today, 'America/New_York', -5));
+  return bits.map((bit, i) => isMarker(i) ? 8 : bit ? 5 : 2);
+}
+
+// 英國當地時間，送的是下一分鐘的時間
+function encodeMsf(ms) {
+  const next = ms + MINUTE;
+  const t = toZone(next, 'Europe/London');
+  const dst = at => isDst(at, 'Europe/London', 0);
+  const a = Array(60).fill(0);
+  const b = Array(60).fill(0);
+  put(a, 17, t.getUTCFullYear() % 100, [80, 40, 20, 10, 8, 4, 2, 1]);
+  put(a, 25, t.getUTCMonth() + 1, [10, 8, 4, 2, 1]);
+  put(a, 30, t.getUTCDate(), [20, 10, 8, 4, 2, 1]);
+  put(a, 36, t.getUTCDay(), [4, 2, 1]);
+  put(a, 39, t.getUTCHours(), [20, 10, 8, 4, 2, 1]);
+  put(a, 45, t.getUTCMinutes(), [40, 20, 10, 8, 4, 2, 1]);
+  a.fill(1, 53, 59);
+  b[53] = Number(dst(ms) !== dst(ms + 61 * MINUTE)); // 夏令時間即將切換
+  // 奇同位元
+  [[17, 25], [25, 36], [36, 39], [39, 52]].forEach(([from, to], i) => { b[54 + i] = 1 - count(a.slice(from, to)) % 2; });
+  b[58] = Number(dst(next));
+  return a.map((bit, i) => i === 0 ? 5 : 1 + bit + b[i]);
+}
+
+// 德國當地時間，送的是下一分鐘的時間，低位在前
+function encodeDcf77(ms) {
+  const next = ms + MINUTE;
+  const t = toZone(next, 'Europe/Berlin');
+  const dst = at => isDst(at, 'Europe/Berlin', 1);
+  const bits = Array(60).fill(0);
+  bits[16] = Number(dst(ms) !== dst(ms + HOUR)); // 夏令時間即將切換
+  bits[17] = Number(dst(next));
+  bits[18] = 1 - bits[17];
+  bits[20] = 1;
+  put(bits, 21, t.getUTCMinutes(), [1, 2, 4, 8, 10, 20, 40]);
+  bits[28] = count(bits.slice(21, 28)) % 2;
+  put(bits, 29, t.getUTCHours(), [1, 2, 4, 8, 10, 20]);
+  bits[35] = count(bits.slice(29, 35)) % 2;
+  put(bits, 36, t.getUTCDate(), [1, 2, 4, 8, 10, 20]);
+  put(bits, 42, t.getUTCDay() || 7, [1, 2, 4]);
+  put(bits, 45, t.getUTCMonth() + 1, [1, 2, 4, 8, 10]);
+  put(bits, 50, t.getUTCFullYear() % 100, [1, 2, 4, 8, 10, 20, 40, 80]);
+  bits[58] = count(bits.slice(36, 58)) % 2;
+  return bits.map((bit, i) => i === 59 ? 0 : 1 + bit);
+}
+
+// 喇叭播電台頻率的 1/divisor，靠諧波得到電台頻率。
+// 3 倍諧波較強，但 77.5 kHz 的 1/3 超過音訊上限 24 kHz，只能用 1/5。
+// low 是弱訊號的音量，與真實電台相同；BPC 改成 0（完全靜音）時實測收不到
+const STATIONS = {
+  bpc: { hz: 68500, divisor: 3, low: 0.316, encode: encodeBpc },
+  jjy40: { hz: 40000, divisor: 3, low: 0.316, encode: encodeJjy, startsHigh: true },
+  jjy60: { hz: 60000, divisor: 3, low: 0.316, encode: encodeJjy, startsHigh: true },
+  wwvb: { hz: 60000, divisor: 3, low: 0.141, encode: encodeWwvb },
+  msf: { hz: 60000, divisor: 3, low: 0, encode: encodeMsf },
+  dcf77: { hz: 77500, divisor: 5, low: 0.15, encode: encodeDcf77 },
+};
+
+// 取樣值截成整數階，有些裝置這樣才會漏出諧波（做法同 timestation）。長度取 3 秒，各電台都剛好是整數個週期，循環時不會中斷
+function createTone({ hz, divisor }) {
+  const buffer = ctx.createBuffer(1, ctx.sampleRate * 3, ctx.sampleRate);
+  const period = ctx.sampleRate * divisor;
+  const steps = ctx.sampleRate / divisor;
+  buffer.getChannelData(0).forEach((_, n, data) => {
+    data[n] = Math.trunc(Math.sin(2 * Math.PI * (n * hz % period) / period) * steps) / steps;
+  });
+  const source = ctx.createBufferSource();
+  source.buffer = buffer;
+  source.loop = true;
+  return source;
+}
+
+let ctx = null, station, gain, nextMinute, timer, startedAt, wakeLock;
+
+function scheduleMinute(minuteMs) {
+  // 系統時間對應到音訊時間，扣掉輸出延遲
+  const offset = ctx.currentTime - (ctx.outputLatency || 0) - Date.now() / 1000;
+  const [first, rest] = station.startsHigh ? [1, station.low] : [station.low, 1];
+  station.encode(minuteMs).forEach((length, i) => {
+    const at = minuteMs / 1000 + i + offset;
+    if (at < ctx.currentTime) return;
+    if (length) gain.gain.setValueAtTime(first, at);
+    gain.gain.setValueAtTime(rest, at + length / 10);
+  });
+}
+
+function tick() {
+  const now = Date.now();
+  pen.fillRect(0, 0, 1, 1); // 有新畫面，影片才會持續播放
+  // 預排 2 分鐘，分頁在背景時計時器變慢也不會中斷
+  while (nextMinute < now + 2 * MINUTE) {
+    scheduleMinute(nextMinute);
+    nextMinute += MINUTE;
+  }
+  clock.textContent = new Date(now).toLocaleTimeString('sv-SE');
+  date.textContent = new Date(now).toLocaleDateString('sv-SE');
+  const sec = Math.floor((now - startedAt) / 1000);
+  statusEl.textContent = ctx.state === 'running'
+    ? '發送中，已 ' + Math.floor(sec / 60) + ' 分 ' + (sec % 60) + ' 秒'
+    : '音訊未啟動（' + ctx.state + '）';
+}
+
+async function start() {
+  // 22.8 kHz 需要 48 kHz 取樣率才播得出來
+  ctx = new AudioContext({ sampleRate: 48000 });
+  gain = ctx.createGain();
+  gain.gain.value = 0;
+  station = STATIONS[stationSelect.value];
+  stationSelect.disabled = true;
+  const tone = createTone(station);
+  tone.connect(gain).connect(ctx.destination);
+  tone.start();
+  toggle.textContent = '停止';
+  toggle.className = 'on';
+  await ctx.resume();
+  startedAt = Date.now();
+  nextMinute = Math.floor(startedAt / MINUTE) * MINUTE;
+  // 直接開檔案時 wakeLock 可能不可用，另外播放無聲影片防止熄屏
+  awake.srcObject = canvas.captureStream();
+  awake.play().catch(() => {});
+  tick();
+  timer = setInterval(tick, 200);
+  wakeLock = await navigator.wakeLock?.request('screen').catch(() => null);
+}
+
+function stop() {
+  clearInterval(timer);
+  ctx.close();
+  ctx = null;
+  wakeLock?.release();
+  awake.srcObject = null;
+  stationSelect.disabled = false;
+  toggle.textContent = '開始';
+  toggle.className = '';
+  statusEl.textContent = '未發送';
+}
+
+const awake = document.getElementById('awake');
+const canvas = document.createElement('canvas');
+const pen = canvas.getContext('2d');
+const clock = document.getElementById('clock');
+const date = document.getElementById('date');
+const stationSelect = document.getElementById('station');
+const toggle = document.getElementById('toggle');
+const statusEl = document.getElementById('status');
+toggle.onclick = () => ctx ? stop() : start();
+</script>
+</body>
+</html>
