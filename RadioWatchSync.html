@@ -16,7 +16,7 @@
 </style>
 </head>
 <body>
-<select id="station">
+<select id="station" autocomplete="off">
   <option value="bpc">中國 BPC 68.5 kHz</option>
   <option value="jjy40">日本 JJY 40 kHz</option>
   <option value="jjy60">日本 JJY 60 kHz</option>
@@ -30,7 +30,7 @@
 <button id="toggle">開始</button>
 <div id="status">未發送</div>
 <p>音量開到最大，不要戴著耳機。發送時保持螢幕開啟。</p>
-<p>版本 5</p>
+<p>版本 6</p>
 <video id="awake" muted playsinline></video>
 <script>
 const MINUTE = 60000;
@@ -258,6 +258,15 @@ const date = document.getElementById('date');
 const stationSelect = document.getElementById('station');
 const toggle = document.getElementById('toggle');
 const statusEl = document.getElementById('status');
+// 進入頁面時依手機時區先選好電台，使用者可自行改選
+function stationForZone(zone) {
+  if (/^Asia\/(Tokyo|Seoul)$/.test(zone)) return 'jjy40';
+  if (/^Europe\/London$/.test(zone)) return 'msf';
+  if (/^Europe\//.test(zone)) return 'dcf77';
+  if (/^(America\/|Pacific\/Honolulu$)/.test(zone)) return 'wwvb';
+  return 'bpc';
+}
+stationSelect.value = stationForZone(Intl.DateTimeFormat().resolvedOptions().timeZone);
 toggle.onclick = () => ctx ? stop() : start();
 </script>
 </body>
